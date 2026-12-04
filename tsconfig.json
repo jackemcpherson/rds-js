@@ -10,11 +10,9 @@
     "exactOptionalPropertyTypes": true,
     "forceConsistentCasingInFileNames": true,
     "skipLibCheck": true,
-    "types": [],
-    "outDir": "dist",
-    "rootDir": "."
+    "noEmit": true,
+    "types": []
   },
   "include": ["src/**/*.ts"],
-  "references": [{ "path": "./tsconfig.test.json" }],
   "exclude": ["node_modules", "dist"]
 }

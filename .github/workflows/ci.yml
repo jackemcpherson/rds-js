@@ -34,8 +34,22 @@ jobs:
       - name: Lint and format
         run: bun run check
 
-      - name: Test
+      - name: Test (Vitest / Node)
         run: bun run test
+
+      - name: Test (Bun / JavaScriptCore)
+        run: bun test
 
       - name: Build
         run: bun run build
+
+      - name: Smoke-test built bundle
+        run: |
+          bun -e '
+            import { readFileSync } from "node:fs";
+            import { parseRds, isDataFrame, toRows } from "./dist/index.js";
+            const df = await parseRds(new Uint8Array(readFileSync("test/fixtures/dataframe_na.rds")));
+            if (!isDataFrame(df) || toRows(df)[2]?.z !== null) {
+              throw new Error("Built bundle smoke test failed");
+            }
+          '

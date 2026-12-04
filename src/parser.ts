@@ -13,26 +13,55 @@ import {
 const textDecoder = new TextDecoder("utf-8");
 const latin1Decoder = new TextDecoder("latin1");
 
+/**
+ * Maximum SEXP nesting depth. Real-world R objects nest a handful of
+ * levels; deeply nested VEC/pairlist chains in crafted input would
+ * otherwise overflow the stack as an uncontrolled RangeError.
+ */
+const MAX_DEPTH = 1_000;
+
+/**
+ * Default ceiling on expanded ALTREP compact sequences when
+ * `maxAltrepLength` is not specified (~800 MB of boxed numbers).
+ */
+const DEFAULT_MAX_ALTREP_LENGTH = 100_000_000;
+
+/** ECMAScript `TimeClip` limit for valid `Date` timestamps (±100,000,000 days). */
+const MAX_DATE_MS = 8_640_000_000_000_000;
+
 /** Attributes parsed from an R object. */
 interface RAttributes {
-  names?: string[];
-  class?: string[];
-  levels?: string[];
-  "row.names"?: unknown;
-  tzone?: string[];
+  names?: unknown;
+  class?: unknown;
+  levels?: unknown;
   [key: string]: unknown;
 }
 
-/** Reference table for back-references during deserialization. */
-class RefTable {
-  private readonly refs: unknown[] = [];
+/** Internal stream parsing limits. */
+export interface ParseStreamOptions {
+  readonly maxBytes?: number | undefined;
+  readonly maxAltrepLength?: number | undefined;
+}
 
-  add(obj: unknown): number {
-    this.refs.push(obj);
-    return this.refs.length;
+/** Per-invocation state for `parseStream` (back-references, recursion depth, limits). */
+class ParseContext {
+  private readonly refs: unknown[] = [];
+  depth = 0;
+  readonly nativeLatin1: boolean;
+  readonly maxBytes: number | undefined;
+  readonly maxAltrepLength: number;
+
+  constructor(nativeLatin1: boolean, maxBytes?: number, maxAltrepLength?: number) {
+    this.nativeLatin1 = nativeLatin1;
+    this.maxBytes = maxBytes;
+    this.maxAltrepLength = maxAltrepLength ?? DEFAULT_MAX_ALTREP_LENGTH;
   }
 
-  get(index: number): unknown {
+  addRef(obj: unknown): void {
+    this.refs.push(obj);
+  }
+
+  getRef(index: number): unknown {
     if (index < 1 || index > this.refs.length) {
       throw new RdsError(`Invalid reference index: ${index}`);
     }
@@ -40,7 +69,29 @@ class RefTable {
   }
 }
 
-export function parseStream(data: Uint8Array): unknown {
+/** Assign an own enumerable property without triggering `Object.prototype.__proto__`. */
+export function setOwnProperty(target: Record<string, unknown>, key: string, value: unknown): void {
+  if (key === "__proto__") {
+    Object.defineProperty(target, key, {
+      value,
+      writable: true,
+      enumerable: true,
+      configurable: true,
+    });
+  } else {
+    target[key] = value;
+  }
+}
+
+export function parseStream(data: Uint8Array, options?: ParseStreamOptions): unknown {
+  const maxAltrepLength = options?.maxAltrepLength;
+  if (
+    maxAltrepLength !== undefined &&
+    (!Number.isSafeInteger(maxAltrepLength) || maxAltrepLength < 0)
+  ) {
+    throw new RdsError(`Invalid maxAltrepLength: ${maxAltrepLength}`);
+  }
+
   const reader = new RdsReader(data);
   const format = reader.readFormatByte();
 
@@ -60,101 +111,103 @@ export function parseStream(data: Uint8Array): unknown {
   // Minimum reader R version (informational, skip)
   reader.readInt();
 
-  // Version 3 has native encoding
+  // Version 3 records the writer's native string encoding
+  let nativeLatin1 = false;
   if (version === 3) {
     const encodingLen = reader.readInt();
-    // Skip the encoding string — we always decode as UTF-8
-    reader.readBytes(encodingLen);
+    const encoding = textDecoder.decode(reader.readBytes(encodingLen));
+    nativeLatin1 = /^(?:latin1|iso-?8859-1|cp1252|windows-1252)$/i.test(encoding);
   }
 
-  const refTable = new RefTable();
-  return readItem(reader, refTable);
+  const ctx = new ParseContext(nativeLatin1, options?.maxBytes, maxAltrepLength);
+  return readItem(reader, ctx);
 }
 
-/**
- * Maximum SEXP nesting depth. Real-world R objects nest a handful of
- * levels; deeply nested VEC/pairlist chains in crafted input would
- * otherwise overflow the stack as an uncontrolled RangeError.
- */
-const MAX_DEPTH = 1_000;
+function readItem(reader: RdsReader, ctx: ParseContext): unknown {
+  const flags = reader.readInt();
+  return readItemWithFlags(reader, ctx, flags);
+}
 
-let currentDepth = 0;
-
-function readItem(reader: RdsReader, refs: RefTable): unknown {
-  if (currentDepth >= MAX_DEPTH) {
+function readItemWithFlags(reader: RdsReader, ctx: ParseContext, flags: number): unknown {
+  if (ctx.depth >= MAX_DEPTH) {
     throw new RdsError(`Maximum nesting depth (${MAX_DEPTH}) exceeded`);
   }
-  currentDepth++;
+  ctx.depth++;
   try {
-    return readItemUnguarded(reader, refs);
+    return readItemUnguarded(reader, ctx, flags);
   } finally {
-    currentDepth--;
+    ctx.depth--;
   }
 }
 
-function readItemUnguarded(reader: RdsReader, refs: RefTable): unknown {
-  const flags = reader.readInt();
+function readItemUnguarded(reader: RdsReader, ctx: ParseContext, flags: number): unknown {
   const sexpType = flags & FLAGS.TYPE_MASK;
   const hasAttributes = (flags & FLAGS.ATTR_BIT) !== 0;
-  const hasTag = (flags & FLAGS.TAG_BIT) !== 0;
   const isObject = (flags & FLAGS.OBJECT_BIT) !== 0;
   const gpFlags = (flags & FLAGS.GP_MASK) >>> FLAGS.GP_SHIFT;
 
   switch (sexpType) {
     case SEXP.NIL:
     case PSEUDO.NILVALUE:
-      return null;
-
     case PSEUDO.GLOBALENV:
     case PSEUDO.EMPTYENV:
     case PSEUDO.BASEENV:
     case PSEUDO.BASENAMESPACE:
+    case PSEUDO.MISSINGARG:
+    case PSEUDO.UNBOUNDVALUE:
       return null;
 
     case PSEUDO.REF: {
-      const refIndex = unpackRefIndex(flags);
-      return refs.get(refIndex);
+      const refIndex = readRefIndex(reader, flags);
+      return ctx.getRef(refIndex);
     }
 
-    case PSEUDO.NAMESPACESXP:
-    case PSEUDO.PACKAGESXP: {
-      const info = readPersistentNames(reader, refs);
-      refs.add(info);
+    case PSEUDO.PERSISTSXP:
+    case PSEUDO.PACKAGESXP:
+    case PSEUDO.NAMESPACESXP: {
+      const info = readPersistentNames(reader, ctx);
+      ctx.addRef(info);
       return info;
     }
 
     case SEXP.SYM:
-      return readSymbol(reader, refs);
+      return readSymbol(reader, ctx);
 
     case SEXP.LIST:
-      return readPairlist(reader, refs, hasAttributes, hasTag);
+    case PSEUDO.ATTRLISTSXP:
+      return readPairlist(reader, ctx, flags);
 
-    case SEXP.CHAR:
-      return readCharsxp(reader, gpFlags);
+    case SEXP.CHAR: {
+      const value = readCharsxp(reader, ctx, gpFlags);
+      if (hasAttributes) {
+        readAttributes(reader, ctx);
+      }
+      return value;
+    }
 
     case SEXP.LGL:
-      return readLogicalVector(reader, refs, hasAttributes);
+      return readLogicalVector(reader, ctx, hasAttributes);
 
     case SEXP.INT:
-      return readIntegerVector(reader, refs, hasAttributes, isObject);
+      return readIntegerVector(reader, ctx, hasAttributes, isObject);
 
     case SEXP.REAL:
-      return readRealVector(reader, refs, hasAttributes, isObject);
+      return readRealVector(reader, ctx, hasAttributes, isObject);
 
     case SEXP.STR:
-      return readStringVector(reader, refs, hasAttributes);
+      return readStringVector(reader, ctx, hasAttributes);
 
     case SEXP.VEC:
-      return readGenericVector(reader, refs, hasAttributes, isObject);
+      return readGenericVector(reader, ctx, hasAttributes, isObject);
 
     case SEXP.RAW:
-      return readRawVector(reader, refs, hasAttributes);
+      return readRawVector(reader, ctx, hasAttributes);
 
     case SEXP.CPLX:
-      return readComplexVector(reader, refs, hasAttributes);
+      return readComplexVector(reader, ctx, hasAttributes);
 
     case PSEUDO.ALTREP:
-      return readAltrep(reader, refs);
+      return readAltrep(reader, ctx, hasAttributes, isObject);
 
     default:
       throw new UnsupportedTypeError(
@@ -164,31 +217,38 @@ function readItemUnguarded(reader: RdsReader, refs: RefTable): unknown {
   }
 }
 
-function unpackRefIndex(flags: number): number {
+function readRefIndex(reader: RdsReader, flags: number): number {
   const index = flags >>> 8;
-  return index === 0 ? -1 : index; // 0 means "read next int" — shouldn't happen in practice for v2/v3
+  return index === 0 ? reader.readInt() : index;
 }
 
-function readPersistentNames(reader: RdsReader, refs: RefTable): string[] {
+/** Read R's `InStringVec` representation (`int32(0)` + `length` + `CHARSXP` items). */
+function readPersistentNames(reader: RdsReader, ctx: ParseContext): string[] {
+  const hasNames = reader.readInt();
+  if (hasNames !== 0) {
+    throw new RdsError(`Unsupported persistent string names flag: ${hasNames}`);
+  }
+  const length = readLength(reader);
   const names: string[] = [];
-  for (;;) {
-    const item = readItem(reader, refs);
-    if (item === null) break;
-    if (typeof item === "string") names.push(item);
+  for (let i = 0; i < length; i++) {
+    const item = readItem(reader, ctx);
+    if (typeof item === "string") {
+      names.push(item);
+    }
   }
   return names;
 }
 
-function readSymbol(reader: RdsReader, refs: RefTable): string {
-  const charValue = readItem(reader, refs);
+function readSymbol(reader: RdsReader, ctx: ParseContext): string {
+  const charValue = readItem(reader, ctx);
   if (typeof charValue !== "string") {
     throw new RdsError("Expected CHARSXP for symbol name");
   }
-  refs.add(charValue);
+  ctx.addRef(charValue);
   return charValue;
 }
 
-function readCharsxp(reader: RdsReader, gpFlags: number): string | null {
+function readCharsxp(reader: RdsReader, ctx: ParseContext, gpFlags: number): string | null {
   const length = reader.readInt();
 
   // NA string sentinel
@@ -206,52 +266,103 @@ function readCharsxp(reader: RdsReader, gpFlags: number): string | null {
   if (gpFlags & CHAR_ENCODING.LATIN1) {
     return latin1Decoder.decode(bytes);
   }
+  if (gpFlags & CHAR_ENCODING.UTF8) {
+    return textDecoder.decode(bytes);
+  }
+  if (gpFlags & CHAR_ENCODING.BYTES) {
+    return decodeBytesAsLatin1CodePoints(bytes);
+  }
 
-  // Default to UTF-8 (covers both UTF8 flag set and unset)
-  return textDecoder.decode(bytes);
+  return ctx.nativeLatin1 ? latin1Decoder.decode(bytes) : textDecoder.decode(bytes);
 }
 
+function decodeBytesAsLatin1CodePoints(bytes: Uint8Array): string {
+  let out = "";
+  for (let i = 0; i < bytes.byteLength; i++) {
+    const byte = bytes[i];
+    if (byte !== undefined) {
+      out += String.fromCharCode(byte);
+    }
+  }
+  return out;
+}
+
+/**
+ * Read a pairlist (`LISTSXP` / `ATTRLISTSXP`) iteratively along `CDR`.
+ *
+ * Returns a plain object when any element has a tag (e.g. R object attributes),
+ * or an array of values when all elements are untagged (e.g. ALTREP info/state).
+ */
 function readPairlist(
   reader: RdsReader,
-  refs: RefTable,
-  hasAttributes: boolean,
-  hasTag: boolean,
-): RAttributes {
-  // Pairlists are used for attributes — we parse them into a plain object
-  const attrs: RAttributes = {};
+  ctx: ParseContext,
+  initialFlags: number,
+): Record<string, unknown> | unknown[] {
+  const tagged: Record<string, unknown> = {};
+  const untagged: unknown[] = [];
+  let sawTag = false;
+  let flags = initialFlags;
 
-  if (hasAttributes) {
-    // Attributes on the pairlist itself (rare, skip)
-    readItem(reader, refs);
+  for (;;) {
+    const sexpType = flags & FLAGS.TYPE_MASK;
+    const hasAttributes = sexpType === PSEUDO.ATTRLISTSXP || (flags & FLAGS.ATTR_BIT) !== 0;
+    const hasTag = (flags & FLAGS.TAG_BIT) !== 0;
+
+    if (hasAttributes) {
+      // Attributes on the pairlist cell itself (rare, skip)
+      readItem(reader, ctx);
+    }
+
+    let tag: string | null = null;
+    if (hasTag) {
+      const tagValue = readItem(reader, ctx);
+      tag = typeof tagValue === "string" ? tagValue : null;
+    }
+
+    const value = readItem(reader, ctx);
+    if (tag !== null) {
+      sawTag = true;
+      setOwnProperty(tagged, tag, value);
+    } else {
+      untagged.push(value);
+    }
+
+    const nextFlags = reader.readInt();
+    const nextType = nextFlags & FLAGS.TYPE_MASK;
+    if (nextType === SEXP.NIL || nextType === PSEUDO.NILVALUE) {
+      break;
+    }
+    if (nextType === SEXP.LIST || nextType === PSEUDO.ATTRLISTSXP) {
+      flags = nextFlags;
+      continue;
+    }
+
+    // Dotted pair with a non-pairlist CDR
+    const cdr = readItemWithFlags(reader, ctx, nextFlags);
+    if (isPlainRecord(cdr)) {
+      sawTag = true;
+      for (const [k, v] of Object.entries(cdr)) {
+        setOwnProperty(tagged, k, v);
+      }
+    }
+    break;
   }
 
-  let tag: string | null = null;
-  if (hasTag) {
-    const tagValue = readItem(reader, refs);
-    tag = typeof tagValue === "string" ? tagValue : null;
-  }
-
-  const value = readItem(reader, refs);
-
-  if (tag !== null) {
-    attrs[tag] = value;
-  }
-
-  // Read the CDR (rest of pairlist)
-  const rest = readItem(reader, refs);
-  if (rest !== null && typeof rest === "object" && !Array.isArray(rest)) {
-    Object.assign(attrs, rest);
-  }
-
-  return attrs;
+  return sawTag ? tagged : untagged;
 }
 
-function readAttributes(reader: RdsReader, refs: RefTable): RAttributes {
-  const attrs = readItem(reader, refs);
-  if (attrs !== null && typeof attrs === "object" && !Array.isArray(attrs)) {
-    return attrs as RAttributes;
-  }
-  return {};
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+  return (
+    value !== null &&
+    typeof value === "object" &&
+    !Array.isArray(value) &&
+    !(value instanceof Uint8Array)
+  );
+}
+
+function readAttributes(reader: RdsReader, ctx: ParseContext): RAttributes {
+  const attrs = readItem(reader, ctx);
+  return isPlainRecord(attrs) ? attrs : {};
 }
 
 function readLength(reader: RdsReader): number {
@@ -261,7 +372,7 @@ function readLength(reader: RdsReader): number {
       ? // Long vector: two ints forming a 64-bit length
         reader.readInt() * 0x100000000 + (reader.readInt() >>> 0)
       : len;
-  if (resolved < 0) {
+  if (!Number.isSafeInteger(resolved) || resolved < 0) {
     throw new RdsError(`Invalid negative vector length: ${resolved}`);
   }
   // Every element of every vector type consumes at least one input byte,
@@ -278,7 +389,7 @@ function readLength(reader: RdsReader): number {
 
 function readLogicalVector(
   reader: RdsReader,
-  refs: RefTable,
+  ctx: ParseContext,
   hasAttributes: boolean,
 ): (boolean | null)[] {
   const length = readLength(reader);
@@ -290,7 +401,7 @@ function readLogicalVector(
   }
 
   if (hasAttributes) {
-    readAttributes(reader, refs);
+    readAttributes(reader, ctx);
   }
 
   return result;
@@ -298,10 +409,10 @@ function readLogicalVector(
 
 function readIntegerVector(
   reader: RdsReader,
-  refs: RefTable,
+  ctx: ParseContext,
   hasAttributes: boolean,
   isObject: boolean,
-): (number | null)[] | (string | null)[] {
+): (number | string | null)[] {
   const length = readLength(reader);
   const raw: (number | null)[] = new Array(length);
 
@@ -311,20 +422,68 @@ function readIntegerVector(
   }
 
   if (hasAttributes) {
-    const attrs = readAttributes(reader, refs);
-
-    // Factor: resolve integer indices to level strings
-    if (isObject && isFactor(attrs)) {
-      const levels = attrs.levels;
-      if (levels) {
-        const resolved: (string | null)[] = new Array(length);
-        for (let i = 0; i < length; i++) {
-          const idx = raw[i];
-          resolved[i] = idx === null || idx === undefined ? null : (levels[idx - 1] ?? null);
-        }
-        return resolved;
-      }
+    const attrs = readAttributes(reader, ctx);
+    if (isObject) {
+      return applyNumericClassAttributes(raw, attrs, true);
     }
+  }
+
+  return raw;
+}
+
+function readRealVector(
+  reader: RdsReader,
+  ctx: ParseContext,
+  hasAttributes: boolean,
+  isObject: boolean,
+): (number | string | null)[] {
+  const length = readLength(reader);
+  const raw: (number | null)[] = new Array(length);
+
+  for (let i = 0; i < length; i++) {
+    raw[i] = reader.readDoubleOrNa();
+  }
+
+  if (hasAttributes) {
+    const attrs = readAttributes(reader, ctx);
+    if (isObject) {
+      return applyNumericClassAttributes(raw, attrs, false);
+    }
+  }
+
+  return raw;
+}
+
+function applyNumericClassAttributes(
+  raw: (number | null)[],
+  attrs: RAttributes,
+  allowFactor: boolean,
+): (number | string | null)[] {
+  if (allowFactor && isFactor(attrs)) {
+    const levels =
+      Object.hasOwn(attrs, "levels") && Array.isArray(attrs.levels) ? attrs.levels : null;
+    if (levels !== null) {
+      const resolved: (string | null)[] = new Array(raw.length);
+      for (let i = 0; i < raw.length; i++) {
+        const idx = raw[i];
+        const level =
+          idx !== null && idx !== undefined && idx >= 1 && idx <= levels.length
+            ? levels[idx - 1]
+            : null;
+        resolved[i] = typeof level === "string" ? level : null;
+      }
+      return resolved;
+    }
+  }
+
+  // Date class: days since 1970-01-01 → ISO date string
+  if (hasClass(attrs, "Date")) {
+    return raw.map((v) => (v === null ? null : epochDaysToIsoDate(v)));
+  }
+
+  // POSIXct class: seconds since epoch → ISO datetime string (always UTC)
+  if (hasClass(attrs, "POSIXct")) {
+    return raw.map((v) => (v === null ? null : epochSecondsToIsoDatetime(v)));
   }
 
   return raw;
@@ -334,84 +493,61 @@ function isFactor(attrs: RAttributes): boolean {
   return hasClass(attrs, "factor") || hasClass(attrs, "ordered");
 }
 
-// Shared buffer for NA_real_ bit-pattern checking (avoids per-call allocation)
-const _naCheckBuf = new ArrayBuffer(8);
-const _naCheckF64 = new Float64Array(_naCheckBuf);
-const _naCheckU32 = new Uint32Array(_naCheckBuf);
-
-function isNaReal(value: number): boolean {
-  if (!Number.isNaN(value)) return false;
-  _naCheckF64[0] = value;
-  // NA_real_ has a specific NaN bit pattern: 0x7FF00000000007A2
-  return _naCheckU32[1] === NA.REAL_HI && _naCheckU32[0] === NA.REAL_LO;
-}
-
-function readRealVector(
-  reader: RdsReader,
-  refs: RefTable,
-  hasAttributes: boolean,
-  isObject: boolean,
-): (number | string | null)[] {
-  const length = readLength(reader);
-  const raw: (number | null)[] = new Array(length);
-
-  for (let i = 0; i < length; i++) {
-    const val = reader.readDouble();
-    raw[i] = isNaReal(val) ? null : val;
-  }
-
-  if (hasAttributes) {
-    const attrs = readAttributes(reader, refs);
-
-    // Date class: days since 1970-01-01 → ISO date string
-    if (isObject && hasClass(attrs, "Date")) {
-      return raw.map((v) => (v === null ? null : epochDaysToIsoDate(v)));
-    }
-
-    // POSIXct class: seconds since epoch → ISO datetime string (always UTC)
-    if (isObject && hasClass(attrs, "POSIXct")) {
-      return raw.map((v) => (v === null ? null : epochSecondsToIsoDatetime(v)));
-    }
-  }
-
-  return raw;
-}
-
 function hasClass(attrs: RAttributes, className: string): boolean {
-  return attrs.class?.includes(className) ?? false;
+  return (
+    Object.hasOwn(attrs, "class") && Array.isArray(attrs.class) && attrs.class.includes(className)
+  );
 }
 
-function epochDaysToIsoDate(days: number): string {
-  const ms = Math.round(days) * 86400000;
+function epochDaysToIsoDate(days: number): string | null {
+  if (!Number.isFinite(days)) return null;
+  const ms = Math.floor(days) * 86_400_000;
+  if (Math.abs(ms) > MAX_DATE_MS) {
+    throw new RdsError(`Date value out of representable range: ${days}`);
+  }
   const d = new Date(ms);
   const year = d.getUTCFullYear();
+  const yearStr = year < 0 ? `-${String(-year).padStart(4, "0")}` : String(year).padStart(4, "0");
   const month = String(d.getUTCMonth() + 1).padStart(2, "0");
   const day = String(d.getUTCDate()).padStart(2, "0");
-  return `${year}-${month}-${day}`;
+  return `${yearStr}-${month}-${day}`;
 }
 
-function epochSecondsToIsoDatetime(seconds: number): string {
-  const ms = Math.round(seconds * 1000);
+function epochSecondsToIsoDatetime(seconds: number): string | null {
+  if (!Number.isFinite(seconds)) return null;
+  const ms = Math.round(seconds * 1_000);
+  if (Math.abs(ms) > MAX_DATE_MS) {
+    throw new RdsError(`POSIXct value out of representable range: ${seconds}`);
+  }
   return new Date(ms).toISOString();
 }
 
 function readStringVector(
   reader: RdsReader,
-  refs: RefTable,
+  ctx: ParseContext,
   hasAttributes: boolean,
 ): (string | null)[] {
   const length = readLength(reader);
   const result: (string | null)[] = new Array(length);
 
-  // Inline CHARSXP reading to avoid readItem dispatch overhead per element
+  // Inline CHARSXP reading on the common path to avoid dispatch overhead per element
   for (let i = 0; i < length; i++) {
     const flags = reader.readInt();
-    const gpFlags = (flags & FLAGS.GP_MASK) >>> FLAGS.GP_SHIFT;
-    result[i] = readCharsxp(reader, gpFlags);
+    const sexpType = flags & FLAGS.TYPE_MASK;
+    if (sexpType === SEXP.CHAR && (flags & FLAGS.ATTR_BIT) === 0) {
+      const gpFlags = (flags & FLAGS.GP_MASK) >>> FLAGS.GP_SHIFT;
+      result[i] = readCharsxp(reader, ctx, gpFlags);
+    } else {
+      const elem = readItemWithFlags(reader, ctx, flags);
+      if (elem !== null && typeof elem !== "string") {
+        throw new RdsError(`Expected CHARSXP in character vector, got SEXPTYPE ${sexpType}`);
+      }
+      result[i] = elem;
+    }
   }
 
   if (hasAttributes) {
-    readAttributes(reader, refs);
+    readAttributes(reader, ctx);
   }
 
   return result;
@@ -419,7 +555,7 @@ function readStringVector(
 
 function readGenericVector(
   reader: RdsReader,
-  refs: RefTable,
+  ctx: ParseContext,
   hasAttributes: boolean,
   isObject: boolean,
 ): unknown {
@@ -427,34 +563,41 @@ function readGenericVector(
   const elements: unknown[] = new Array(length);
 
   for (let i = 0; i < length; i++) {
-    elements[i] = readItem(reader, refs);
+    elements[i] = readItem(reader, ctx);
   }
 
   if (hasAttributes) {
-    const attrs = readAttributes(reader, refs);
-
-    // Data frame: return column-major DataFrame (avoids OOM on large datasets)
-    if (isObject && hasClass(attrs, "data.frame") && attrs.names) {
-      return toDataFrame(attrs.names, elements);
-    }
-
-    // Named list (not a data frame): return as object with named keys
-    if (attrs.names) {
-      const obj: Record<string, unknown> = {};
-      for (let i = 0; i < attrs.names.length && i < elements.length; i++) {
-        const name = attrs.names[i];
-        if (name !== undefined) {
-          obj[name] = elements[i];
-        }
-      }
-      return obj;
-    }
+    const attrs = readAttributes(reader, ctx);
+    return applyListAttributes(elements, attrs, isObject);
   }
 
   return elements;
 }
 
-function toDataFrame(names: string[], columns: unknown[]): DataFrame {
+function applyListAttributes(elements: unknown[], attrs: RAttributes, isObject: boolean): unknown {
+  const names = Object.hasOwn(attrs, "names") && Array.isArray(attrs.names) ? attrs.names : null;
+
+  // Data frame: return column-major DataFrame (avoids OOM on large datasets)
+  if (isObject && hasClass(attrs, "data.frame") && names !== null) {
+    return toDataFrame(names, elements);
+  }
+
+  // Named list (not a data frame): return as object with named keys
+  if (names !== null) {
+    const obj: Record<string, unknown> = {};
+    for (let i = 0; i < names.length && i < elements.length; i++) {
+      const name = names[i];
+      if (typeof name === "string") {
+        setOwnProperty(obj, name, elements[i]);
+      }
+    }
+    return obj;
+  }
+
+  return elements;
+}
+
+function toDataFrame(names: unknown[], columns: unknown[]): DataFrame {
   const validNames: string[] = [];
   const validColumns: unknown[][] = [];
   const nCols = Math.min(names.length, columns.length);
@@ -462,7 +605,7 @@ function toDataFrame(names: string[], columns: unknown[]): DataFrame {
   for (let c = 0; c < nCols; c++) {
     const name = names[c];
     const col = columns[c];
-    if (name !== undefined && Array.isArray(col)) {
+    if (typeof name === "string" && Array.isArray(col)) {
       validNames.push(name);
       validColumns.push(col);
     }
@@ -471,12 +614,12 @@ function toDataFrame(names: string[], columns: unknown[]): DataFrame {
   return { names: validNames, columns: validColumns };
 }
 
-function readRawVector(reader: RdsReader, refs: RefTable, hasAttributes: boolean): Uint8Array {
+function readRawVector(reader: RdsReader, ctx: ParseContext, hasAttributes: boolean): Uint8Array {
   const length = readLength(reader);
-  const data = reader.readBytes(length);
+  const data = reader.readBytes(length).slice();
 
   if (hasAttributes) {
-    readAttributes(reader, refs);
+    readAttributes(reader, ctx);
   }
 
   return data;
@@ -484,57 +627,101 @@ function readRawVector(reader: RdsReader, refs: RefTable, hasAttributes: boolean
 
 function readComplexVector(
   reader: RdsReader,
-  refs: RefTable,
+  ctx: ParseContext,
   hasAttributes: boolean,
 ): { re: number | null; im: number | null }[] {
   const length = readLength(reader);
   const result: { re: number | null; im: number | null }[] = new Array(length);
 
   for (let i = 0; i < length; i++) {
-    const re = reader.readDouble();
-    const im = reader.readDouble();
-    result[i] = {
-      re: isNaReal(re) ? null : re,
-      im: isNaReal(im) ? null : im,
-    };
+    const re = reader.readDoubleOrNa();
+    const im = reader.readDoubleOrNa();
+    result[i] = { re, im };
   }
 
   if (hasAttributes) {
-    readAttributes(reader, refs);
+    readAttributes(reader, ctx);
   }
 
   return result;
 }
 
-function readAltrep(reader: RdsReader, refs: RefTable): unknown {
-  // ALTREP serialization: class info pairlist, state, then attr (usually NILVALUE)
-  const info = readItem(reader, refs);
-  const state = readItem(reader, refs);
-  readItem(reader, refs); // attr (typically NILVALUE, discard)
+function readAltrep(
+  reader: RdsReader,
+  ctx: ParseContext,
+  hasAttributes: boolean,
+  isObject: boolean,
+): unknown {
+  // ALTREP serialization: class info pairlist, state, then attr
+  const info = readItem(reader, ctx);
+  const state = readItem(reader, ctx);
+  const attrItem = readItem(reader, ctx);
+  const trailingAttrs = hasAttributes ? readAttributes(reader, ctx) : null;
 
-  // compact_intseq / compact_realseq: state is REALSXP(3) = [n, start, step]
-  if (isCompactSeq(state)) {
-    const seq = state as [number, number, number];
-    const n = seq[0];
-    const start = seq[1];
-    const step = seq[2];
-    const result: number[] = new Array(n);
-    for (let i = 0; i < n; i++) {
-      result[i] = start + i * step;
+  const className = Array.isArray(info) && typeof info[0] === "string" ? info[0] : null;
+  let value: unknown;
+
+  if (
+    className === "compact_intseq" ||
+    className === "compact_realseq" ||
+    (className === null && isCompactSeqState(state))
+  ) {
+    value = expandCompactSeq(state, ctx);
+  } else if (className?.startsWith("wrap_")) {
+    value = Array.isArray(state) && state.length === 2 ? state[0] : state;
+  } else if (className === "deferred_string") {
+    const source = Array.isArray(state) ? state[0] : null;
+    value = Array.isArray(source)
+      ? source.map((v) => (v === null || v === undefined ? null : String(v)))
+      : state;
+  } else {
+    value = state;
+  }
+
+  const attrs = isPlainRecord(attrItem) ? attrItem : trailingAttrs;
+  if (attrs !== null && Array.isArray(value)) {
+    const treatAsObject = isObject || Object.hasOwn(attrs, "class");
+    if (treatAsObject && isNumericOrNullArray(value)) {
+      return applyNumericClassAttributes(value, attrs, true);
     }
-    return result;
+    if (Object.hasOwn(attrs, "names")) {
+      return applyListAttributes(value, attrs, treatAsObject);
+    }
   }
 
-  // wrap_*: state is a list/vector containing the actual data
-  if (Array.isArray(state)) {
-    return state;
-  }
-
-  void info;
-  return state;
+  return value;
 }
 
-function isCompactSeq(state: unknown): boolean {
+function expandCompactSeq(state: unknown, ctx: ParseContext): number[] {
+  if (!isCompactSeqState(state)) {
+    throw new RdsError("Invalid ALTREP compact sequence state");
+  }
+  const [n, start, step] = state;
+  if (!Number.isSafeInteger(n) || n < 0) {
+    throw new RdsError(`Invalid ALTREP sequence length: ${n}`);
+  }
+  if (!Number.isFinite(start) || !Number.isFinite(step)) {
+    throw new RdsError("Invalid non-finite ALTREP sequence parameters");
+  }
+  if (ctx.maxBytes !== undefined && n * 8 > ctx.maxBytes) {
+    throw new RdsError(
+      `Expanded ALTREP sequence (${n * 8} bytes) exceeds the ${ctx.maxBytes}-byte limit`,
+    );
+  }
+  if (n > ctx.maxAltrepLength) {
+    throw new RdsError(
+      `ALTREP sequence length ${n} exceeds maximum supported length (${ctx.maxAltrepLength})`,
+    );
+  }
+
+  const result: number[] = new Array(n);
+  for (let i = 0; i < n; i++) {
+    result[i] = start + i * step;
+  }
+  return result;
+}
+
+function isCompactSeqState(state: unknown): state is [number, number, number] {
   return (
     Array.isArray(state) &&
     state.length === 3 &&
@@ -542,4 +729,12 @@ function isCompactSeq(state: unknown): boolean {
     typeof state[1] === "number" &&
     typeof state[2] === "number"
   );
+}
+
+function isNumericOrNullArray(arr: unknown[]): arr is (number | null)[] {
+  for (let i = 0; i < arr.length; i++) {
+    const v = arr[i];
+    if (v !== null && typeof v !== "number") return false;
+  }
+  return true;
 }

@@ -1,4 +1,5 @@
 import { RdsError } from "./errors.js";
+import { NA } from "./types.js";
 
 /** Cursor-based binary reader over a Uint8Array using big-endian (XDR) byte order. */
 export class RdsReader {
@@ -22,8 +23,7 @@ export class RdsReader {
 
   readByte(): number {
     this.ensureAvailable(1);
-    // biome-ignore lint/style/noNonNullAssertion: bounds checked by ensureAvailable
-    const value = this.bytes[this.pos]!;
+    const value = this.view.getUint8(this.pos);
     this.pos += 1;
     return value;
   }
@@ -42,6 +42,29 @@ export class RdsReader {
     return value;
   }
 
+  /**
+   * Read an IEEE 754 float64, returning `null` for R's `NA_real_` sentinel.
+   *
+   * Inspects the big-endian wire words directly when the value is `NaN` because
+   * NaN-boxing engines (JavaScriptCore in Bun/Safari, SpiderMonkey in Firefox)
+   * canonicalize NaN payloads on `getFloat64`, erasing the `0x7a2` marker.
+   */
+  readDoubleOrNa(): number | null {
+    this.ensureAvailable(8);
+    const value = this.view.getFloat64(this.pos, false); // big-endian
+    if (Number.isNaN(value)) {
+      const hi = this.view.getUint32(this.pos, false);
+      const lo = this.view.getUint32(this.pos + 4, false);
+      this.pos += 8;
+      if ((hi === NA.REAL_HI || hi === NA.REAL_QUIET_HI) && lo === NA.REAL_LO) {
+        return null;
+      }
+      return value;
+    }
+    this.pos += 8;
+    return value;
+  }
+
   readBytes(length: number): Uint8Array {
     this.ensureAvailable(length);
     const slice = this.bytes.subarray(this.pos, this.pos + length);
@@ -49,20 +72,22 @@ export class RdsReader {
     return slice;
   }
 
-  /** Read a format character (single ASCII byte) for the serialization header. */
+  /** Read the serialization format header (`"X\n"` for XDR binary). */
   readFormatByte(): string {
     const byte = this.readByte();
-    // Skip newline after format byte
-    if (this.pos < this.bytes.byteLength && this.bytes[this.pos] === 0x0a) {
-      this.pos += 1;
+    if (byte === 0x58) {
+      const newline = this.readByte();
+      if (newline !== 0x0a) {
+        throw new RdsError("Invalid XDR header: expected newline after format byte");
+      }
     }
     return String.fromCharCode(byte);
   }
 
   private ensureAvailable(n: number): void {
-    // A negative count would pass the end-of-data check below and move the
-    // cursor backwards — crafted input could loop the parser forever.
-    if (n < 0) {
+    // A negative or non-integer count would bypass the end-of-data check below
+    // or move the cursor backwards — crafted input could loop the parser forever.
+    if (!Number.isSafeInteger(n) || n < 0) {
       throw new RdsError(`Invalid negative read length ${n} at offset ${this.pos}`);
     }
     if (this.pos + n > this.bytes.byteLength) {

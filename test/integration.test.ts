@@ -4,7 +4,7 @@ import { describe, expect, it } from "vitest";
 import { isDataFrame, parseRds, toRows } from "../src/index.js";
 
 const fixture = (name: string): Uint8Array =>
-  new Uint8Array(readFileSync(join(__dirname, "fixtures", name)));
+  new Uint8Array(readFileSync(join(import.meta.dirname, "fixtures", name)));
 
 describe("large data frame", () => {
   it("parses a 1000-row mixed-type data frame", async () => {
@@ -37,6 +37,7 @@ describe("large data frame", () => {
 
   it("preserves NA values across columns", async () => {
     const result = await parseRds(fixture("large_dataframe.rds"));
+    expect(isDataFrame(result)).toBe(true);
     if (!isDataFrame(result)) return;
     const rows = toRows(result);
     const activeValues = rows.map((r) => r.active);
@@ -48,6 +49,7 @@ describe("large data frame", () => {
 
   it("resolves all factor levels", async () => {
     const result = await parseRds(fixture("large_dataframe.rds"));
+    expect(isDataFrame(result)).toBe(true);
     if (!isDataFrame(result)) return;
     const rows = toRows(result);
     const categories = new Set(rows.map((r) => r.category));

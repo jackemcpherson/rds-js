@@ -1,6 +1,6 @@
 {
   "name": "@jackemcpherson/rds-js",
-  "version": "0.3.0",
+  "version": "0.4.0",
   "description": "Parse R RDS files in JavaScript/TypeScript \u2014 zero dependencies, web-standard APIs only",
   "type": "module",
   "main": "./dist/index.js",
@@ -33,19 +33,18 @@
     "binary"
   ],
   "scripts": {
-    "build": "bunup && bun run build.ts",
-    "test": "vitest",
+    "build": "bunup",
+    "test": "vitest run",
     "check": "biome check .",
     "format": "biome format --write .",
-    "typecheck": "tsc --noEmit",
+    "typecheck": "tsc --noEmit && tsc --noEmit -p tsconfig.test.json",
     "prepublishOnly": "bun run build"
   },
   "devDependencies": {
-    "@biomejs/biome": "^2.4.9",
-    "@types/node": "^26.0.0",
-    "bunup": "^0.16.31",
-    "esbuild": "^0.28.0",
-    "typescript": "^7.0.0",
-    "vitest": "^5.0.0"
+    "@biomejs/biome": "2.5.11",
+    "@types/node": "26.4.0",
+    "bunup": "0.16.32",
+    "typescript": "7.0.2",
+    "vitest": "5.0.0"
   }
 }

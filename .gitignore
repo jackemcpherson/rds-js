@@ -7,6 +7,7 @@ dist/
 coverage/
 *.lcov
 .cache/
+.rumdl_cache/
 *.tsbuildinfo
 .DS_Store
 .idea/

@@ -3,18 +3,23 @@ export type { DataFrame } from "./types.js";
 
 import { decompress } from "./decompress.js";
 import { RdsError } from "./errors.js";
-import { parseStream } from "./parser.js";
+import { parseStream, setOwnProperty } from "./parser.js";
 import type { DataFrame } from "./types.js";
 
 /** Options for {@link parseRds}. */
 export interface ParseRdsOptions {
   /**
-   * Ceiling on the decompressed payload size in bytes. Gzip expands fully
-   * in memory, so without a cap a small crafted file (a decompression
-   * bomb) can exhaust memory. Unset = unlimited, matching the primary
-   * trusted-file use case.
+   * Ceiling on the decompressed payload size in bytes. Gzip and compact ALTREP
+   * sequences expand fully in memory, so without a cap a small crafted file
+   * can exhaust memory. Unset = unlimited, matching the primary trusted-file
+   * use case.
    */
   readonly maxDecompressedBytes?: number | undefined;
+  /**
+   * Maximum element count allowed when expanding ALTREP compact sequences
+   * (`compact_intseq` / `compact_realseq`). Defaults to `100_000_000`.
+   */
+  readonly maxAltrepLength?: number | undefined;
 }
 
 /**
@@ -26,18 +31,31 @@ export interface ParseRdsOptions {
  * - Data frames → {@link DataFrame} (column-major: `{ names, columns }`)
  * - Vectors → arrays of primitives (with `null` for NA values)
  * - Factors → resolved to string arrays
- * - Dates → ISO 8601 strings
+ * - Dates and POSIXct → arrays of ISO 8601 strings
  * - Named lists → plain objects
+ * - Unnamed lists → arrays
  *
  * @param data - The raw (possibly gzipped) RDS bytes.
  * @param options - Optional safety limits for untrusted input.
+ * @returns The deserialized R object as a JavaScript value.
  * @throws {RdsError} if the file is malformed, exceeds limits, or uses unsupported compression
  * @throws {UnsupportedTypeError} if the file contains unsupported R types (closures, environments, etc.)
+ * @example
+ * ```ts
+ * const result = await parseRds(bytes);
+ * if (isDataFrame(result)) {
+ *   console.log(toRows(result));
+ * }
+ * ```
  */
 export async function parseRds(data: Uint8Array, options?: ParseRdsOptions): Promise<unknown> {
-  const decompressed = await decompress(data, options?.maxDecompressedBytes);
+  const maxBytes = options?.maxDecompressedBytes;
+  const decompressed = await decompress(data, maxBytes);
   try {
-    return parseStream(decompressed);
+    return parseStream(decompressed, {
+      maxBytes,
+      maxAltrepLength: options?.maxAltrepLength,
+    });
   } catch (err) {
     // Belt-and-braces: any allocation failure that slips past the length
     // validation surfaces as a typed parse error, never a bare RangeError.
@@ -50,11 +68,16 @@ export async function parseRds(data: Uint8Array, options?: ParseRdsOptions): Pro
 
 /**
  * Check whether a value is a {@link DataFrame} (column-major data frame).
+ *
+ * @param value - Value to inspect.
+ * @returns `true` if `value` has matching `string[]` `names` and `unknown[][]` `columns`.
  */
 export function isDataFrame(value: unknown): value is DataFrame {
-  if (typeof value !== "object" || value === null) return false;
+  if (typeof value !== "object" || value === null || Array.isArray(value)) return false;
   const obj = value as Record<string, unknown>;
-  return Array.isArray(obj.names) && Array.isArray(obj.columns);
+  if (!Array.isArray(obj.names) || !Array.isArray(obj.columns)) return false;
+  if (obj.names.length !== obj.columns.length) return false;
+  return obj.names.every((n) => typeof n === "string") && obj.columns.every(Array.isArray);
 }
 
 /**
@@ -82,7 +105,7 @@ export function toRows(frame: DataFrame): Record<string, unknown>[] {
       const name = names[c];
       const col = columns[c];
       if (name !== undefined && Array.isArray(col)) {
-        row[name] = col[r] ?? null;
+        setOwnProperty(row, name, col[r] ?? null);
       }
     }
     rows[r] = row;

@@ -1,14 +1,16 @@
-# rds-js
+# RDS File Parser for JavaScript
+
+Parse R [RDS files](https://cran.r-project.org/doc/manuals/r-release/R-ints.html#Serialization-Formats)
+in JavaScript and TypeScript. The parser has no runtime dependencies and uses
+Web Standard APIs.
 
 [![CI](https://github.com/jackemcpherson/rds-js/actions/workflows/ci.yml/badge.svg)](https://github.com/jackemcpherson/rds-js/actions/workflows/ci.yml)
 [![npm](https://img.shields.io/npm/v/@jackemcpherson/rds-js)](https://www.npmjs.com/package/@jackemcpherson/rds-js)
 
-Parse R [RDS files](https://cran.r-project.org/doc/manuals/r-release/R-ints.html#Serialization-Formats) in JavaScript/TypeScript. Zero dependencies, web-standard APIs only.
-
-- Data frames become column-major `DataFrame` objects for memory efficiency
-- Factors resolve to strings
-- Dates become ISO 8601 strings
-- NA values become `null`
+- Data frames become memory-efficient, column-major `DataFrame` objects.
+- Factors resolve to strings.
+- Dates become ISO 8601 strings.
+- NA values become `null`.
 
 ## Install
 
@@ -36,25 +38,41 @@ if (isDataFrame(result)) {
 }
 ```
 
-`parseRds` accepts a `Uint8Array` and returns `Promise<unknown>`. Data frames are returned as `DataFrame` objects (`{ names: string[], columns: unknown[][] }`). Use `toRows()` to convert to row objects when needed. Gzip-compressed files are decompressed automatically.
+`parseRds` accepts a `Uint8Array` and returns `Promise<unknown>`. It represents
+data frames as `DataFrame` objects with `names` and `columns` fields. Use
+`toRows()` to convert small data frames to row objects. The parser automatically
+decompresses gzip-compressed files.
 
-## Supported types
+## Supported Types
 
-| R type | JS output |
-|--------|-----------|
-| Data frame | `DataFrame` (`{ names: string[], columns: unknown[][] }`) |
-| Integer/real vector | `number[]` |
-| Character vector | `string[]` |
-| Logical vector | `boolean[]` |
-| Factor | `string[]` (resolved from levels) |
-| Date | `string` (ISO 8601, e.g. `"2024-03-15"`) |
-| POSIXct | `string` (ISO 8601, e.g. `"2024-03-15T10:30:00.000Z"`) |
-| NA | `null` |
-| NULL | `null` |
-| Named list | `Record<string, unknown>` |
-| Raw vector | `Uint8Array` |
+| R type              | JS output                                                                 |
+| ------------------- | ------------------------------------------------------------------------- |
+| Data frame          | `DataFrame` (`{ names: string[], columns: unknown[][] }`)                 |
+| Integer/real vector | `(number \| null)[]`                                                      |
+| Character vector    | `(string \| null)[]`                                                      |
+| Logical vector      | `(boolean \| null)[]`                                                     |
+| Complex vector      | `{ re: number \| null, im: number \| null }[]`                            |
+| Factor / ordered    | `(string \| null)[]` (resolved from levels)                               |
+| Date                | `(string \| null)[]` (ISO 8601, such as `"2024-03-15"`)                   |
+| POSIXct             | `(string \| null)[]` (ISO 8601 UTC, such as `"2024-03-15T10:30:00.000Z"`) |
+| NA                  | `null`                                                                    |
+| NULL                | `null`                                                                    |
+| Named list          | `Record<string, unknown>`                                                 |
+| Unnamed list        | `unknown[]`                                                               |
+| Raw vector          | `Uint8Array`                                                              |
 
-Unsupported types (closures, environments, byte-code, etc.) throw `UnsupportedTypeError`.
+Unsupported closures, environments, and byte-code values throw
+`UnsupportedTypeError` (a subclass of `RdsError`).
+
+Known mapping limits:
+
+- Matrices and arrays return flat 1D vectors (`dim` attributes do not reshape
+  arrays).
+- Named atomic vectors return plain arrays without keys.
+- `DataFrame` omits columns whose parsed value is not a JS array (such as raw
+  byte columns).
+- Named lists with duplicate names keep the last value for that key, and
+  unnamed entries in a partially named list map to the `""` key.
 
 ## Errors
 
@@ -64,34 +82,39 @@ import { parseRds, RdsError, UnsupportedTypeError } from "@jackemcpherson/rds-js
 try {
   const data = await parseRds(buffer);
 } catch (e) {
-  if (e instanceof RdsError) {
-    // Malformed file, unsupported compression, etc.
-  }
   if (e instanceof UnsupportedTypeError) {
     // File contains an R type this library doesn't handle
     console.log(e.sexpType);
+  } else if (e instanceof RdsError) {
+    // Malformed file, unsupported compression, or exceeded limits
   }
 }
 ```
 
-## Untrusted input
+## Untrusted Input
 
-The parser is hardened for hostile bytes: negative or oversized length
-claims, truncated vectors, and malformed headers all surface as typed
-`RdsError`s (never hangs, backwards cursor movement, or uncontrolled
-`RangeError`s), and SEXP nesting is capped at 1,000 levels.
+The parser validates hostile input. It reports negative or oversized lengths,
+truncated vectors, and malformed headers as typed `RdsError` values. These
+checks prevent hangs, backwards cursor movement, and uncontrolled `RangeError`
+values. The parser limits SEXP nesting to 1,000 levels and defaults ALTREP
+compact sequence expansion to 100,000,000 elements.
 
-Gzip payloads expand fully in memory. When parsing files you don't
-control, set a ceiling:
+Gzip payloads and compact ALTREP sequences expand fully in memory. Set explicit
+ceilings when you parse files that you do not control:
 
 ```ts
-// Throws RdsError if the decompressed payload exceeds 64 MB.
-const data = await parseRds(buffer, { maxDecompressedBytes: 64 * 1024 * 1024 });
+// Throws RdsError if decompressed bytes exceed 64 MB or a compact ALTREP
+// sequence exceeds 1,000,000 elements.
+const data = await parseRds(buffer, {
+  maxDecompressedBytes: 64 * 1024 * 1024,
+  maxAltrepLength: 1_000_000,
+});
 ```
 
-Unset, the size is unlimited — matching the common trusted-file case.
+The parser does not limit decompressed file size when you omit
+`maxDecompressedBytes`.
 
-## Runtime compatibility
+## Runtime Compatibility
 
 Works in any environment with `DecompressionStream`, `DataView`, and `TextDecoder`:
 

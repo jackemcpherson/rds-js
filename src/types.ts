@@ -13,17 +13,20 @@ export const SEXP = {
   RAW: 24,
 } as const;
 
-/** Pseudo-SEXPTYPE codes used during serialization. */
+/** Pseudo-SEXPTYPE codes used during serialization (`src/main/serialize.c`). */
 export const PSEUDO = {
   ALTREP: 238,
-  NILVALUE: 254,
-  GLOBALENV: 253,
-  EMPTYENV: 242,
+  ATTRLISTSXP: 239,
   BASEENV: 241,
-  BASENAMESPACE: 247,
+  EMPTYENV: 242,
+  PERSISTSXP: 247,
+  PACKAGESXP: 248,
   NAMESPACESXP: 249,
-  PACKAGESXP: 250,
+  BASENAMESPACE: 250,
   MISSINGARG: 251,
+  UNBOUNDVALUE: 252,
+  GLOBALENV: 253,
+  NILVALUE: 254,
   REF: 255,
 } as const;
 
@@ -40,16 +43,17 @@ export const FLAGS = {
 /** NA sentinel values in R's binary format. */
 export const NA = {
   INTEGER: -2147483648, // 0x80000000 as signed int32
-  // NA_REAL is a specific NaN: 0x7FF00000000007A2
+  // NA_REAL has payload 1954 (0x7a2) with signaling (0x7ff00000) or quiet (0x7ff80000) NaN high word
   REAL_HI: 0x7ff00000,
+  REAL_QUIET_HI: 0x7ff80000,
   REAL_LO: 0x000007a2,
 } as const;
 
 /** CHARSXP encoding bits (within the GP field). */
 export const CHAR_ENCODING = {
+  BYTES: 0x2 as const,
   LATIN1: 0x4 as const,
   UTF8: 0x8 as const,
-  BYTES: 0x20 as const,
 };
 
 /** Serialization format versions we support. */

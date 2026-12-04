@@ -10,11 +10,13 @@ rds-js is a TypeScript library for parsing R [RDS files](https://cran.r-project.
 
 ```bash
 bun install              # Install dependencies
-bun run test             # Run tests (vitest)
-bun run typecheck        # Type-check without emitting (tsc --noEmit)
+bun run test             # Run tests once (vitest run)
+bun run typecheck        # Type-check src and tests (tsc --noEmit)
 bun run check            # Lint + format check (biome check .)
 bun run format           # Auto-format (biome format --write .)
-bun run build            # Build (esbuild → dist/index.js + dist/index.d.ts)
+bun run build            # Build (bunup → dist/index.js + dist/index.d.ts)
+rumdl check --deny-config-warnings .  # Lint Markdown structure
+vale --no-global .       # Lint Markdown prose
 ```
 
 ## Architecture

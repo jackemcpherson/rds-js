@@ -4,11 +4,6 @@ on:
   push:
     tags:
       - "v*"
-  workflow_dispatch:
-    inputs:
-      tag:
-        description: "Tag to release (e.g. v0.2.1)"
-        required: false
 
 permissions:
   contents: read
@@ -36,16 +31,12 @@ jobs:
         with:
           bun-version: "1.4"
 
+      # Node 26 ships npm 11+, which is required for OIDC trusted-publisher
+      # auth without an unpinned global `npm@latest` install.
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
           node-version: "26"
           registry-url: "https://registry.npmjs.org"
-
-      # npm trusted-publisher OIDC auth for `npm publish` requires npm 11.5.1+.
-      # Node 20 ships npm 10.x; provenance signing works on 10.x but the auth
-      # exchange against the registry returns 404 without 11.5.1+.
-      - name: Install npm 11.5.1+
-        run: npm install -g npm@latest
 
       - name: Install dependencies
         run: bun install --frozen-lockfile
@@ -54,7 +45,6 @@ jobs:
         run: bun run build
 
       - name: Verify tag matches package.json version
-        if: startsWith(github.ref, 'refs/tags/')
         run: |
           TAG_VERSION="${GITHUB_REF_NAME#v}"
           PKG_VERSION=$(node -p "require('./package.json').version")
