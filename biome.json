@@ -6,7 +6,7 @@
     "useIgnoreFile": true
   },
   "files": {
-    "includes": ["**", "!!**/dist", "!!**/test/fixtures", "!!**/.rumdl_cache"]
+    "includes": ["**", "!!**/dist", "!!**/test/fixtures"]
   },
   "linter": {
     "enabled": true,
