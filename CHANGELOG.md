@@ -5,11 +5,12 @@ This file records all notable project changes.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 The project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [0.4.1] - 2026-12-29
 
-This change tightens a documented limit for files you do not control.
+This patch release makes a documented memory limit hold for files you do not
+control.
 
-### Fixed in Unreleased
+### Fixed in 0.4.1
 
 - `maxDecompressedBytes` now covers the total size of all expanded ALTREP
   compact sequences in a file. It was checked against each sequence alone, so a

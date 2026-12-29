@@ -1,6 +1,6 @@
 {
   "name": "@jackemcpherson/rds-js",
-  "version": "0.4.0",
+  "version": "0.4.1",
   "description": "Parse R RDS files in JavaScript/TypeScript \u2014 zero dependencies, web-standard APIs only",
   "type": "module",
   "main": "./dist/index.js",
