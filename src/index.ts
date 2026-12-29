@@ -9,10 +9,10 @@ import type { DataFrame } from "./types.js";
 /** Options for {@link parseRds}. */
 export interface ParseRdsOptions {
   /**
-   * Ceiling on the decompressed payload size in bytes. Gzip and compact ALTREP
-   * sequences expand fully in memory, so without a cap a small crafted file
-   * can exhaust memory. Unset = unlimited, matching the primary trusted-file
-   * use case.
+   * Ceiling in bytes on the decompressed payload, and separately on the total
+   * size of all expanded compact ALTREP sequences. Both expand fully in memory,
+   * so without a cap a small crafted file can exhaust memory. Unset = unlimited,
+   * matching the primary trusted-file use case.
    */
   readonly maxDecompressedBytes?: number | undefined;
   /**
