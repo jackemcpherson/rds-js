@@ -50,11 +50,23 @@ class ParseContext {
   readonly nativeLatin1: boolean;
   readonly maxBytes: number | undefined;
   readonly maxAltrepLength: number;
+  /** Bytes allocated so far by expanding compact sequences, across the whole file. */
+  private expandedBytes = 0;
 
   constructor(nativeLatin1: boolean, maxBytes?: number, maxAltrepLength?: number) {
     this.nativeLatin1 = nativeLatin1;
     this.maxBytes = maxBytes;
     this.maxAltrepLength = maxAltrepLength ?? DEFAULT_MAX_ALTREP_LENGTH;
+  }
+
+  /** Count an expansion against `maxBytes` before allocating it. */
+  chargeExpansion(bytes: number): void {
+    this.expandedBytes += bytes;
+    if (this.maxBytes !== undefined && this.expandedBytes > this.maxBytes) {
+      throw new RdsError(
+        `Expanded ALTREP sequences (${this.expandedBytes} bytes) exceed the ${this.maxBytes}-byte limit`,
+      );
+    }
   }
 
   addRef(obj: unknown): void {
@@ -703,11 +715,7 @@ function expandCompactSeq(state: unknown, ctx: ParseContext): number[] {
   if (!Number.isFinite(start) || !Number.isFinite(step)) {
     throw new RdsError("Invalid non-finite ALTREP sequence parameters");
   }
-  if (ctx.maxBytes !== undefined && n * 8 > ctx.maxBytes) {
-    throw new RdsError(
-      `Expanded ALTREP sequence (${n * 8} bytes) exceeds the ${ctx.maxBytes}-byte limit`,
-    );
-  }
+  ctx.chargeExpansion(n * 8);
   if (n > ctx.maxAltrepLength) {
     throw new RdsError(
       `ALTREP sequence length ${n} exceeds maximum supported length (${ctx.maxAltrepLength})`,

@@ -118,6 +118,35 @@ describe("adversarial inputs", () => {
     await expect(parseRds(buildCompactSeq(5), { maxAltrepLength: 1.5 })).rejects.toThrow(RdsError);
   });
 
+  it("counts every compact sequence in a file against maxDecompressedBytes", async () => {
+    // A list of `count` compact sequences of 100 elements (800 bytes) each.
+    const listOfSequences = (count: number): Uint8Array => {
+      const [oneHundredHi, oneHundredLo] = [0x40590000, 0]; // 100 as a double
+      const [oneHi, oneLo] = [0x3ff00000, 0]; // 1 as a double
+      const sequence = [
+        PSEUDO.ALTREP,
+        NILVALUE, // info
+        REALSXP, // state: length, start, step
+        3,
+        oneHundredHi,
+        oneHundredLo,
+        oneHi,
+        oneLo,
+        oneHi,
+        oneLo,
+        NILVALUE, // attr
+      ];
+      return xdrStream([VECSXP, count, ...Array(count).fill(sequence).flat()]);
+    };
+
+    await expect(
+      parseRds(listOfSequences(2), { maxDecompressedBytes: 1_600 }),
+    ).resolves.toHaveLength(2);
+    await expect(parseRds(listOfSequences(3), { maxDecompressedBytes: 1_600 })).rejects.toThrow(
+      /2400 bytes\) exceed the 1600-byte limit/,
+    );
+  });
+
   it("rejects invalid maxDecompressedBytes and oversized uncompressed payloads", async () => {
     const valid = xdrStream([INTSXP, 1, 42]);
     await expect(parseRds(valid, { maxDecompressedBytes: -1 })).rejects.toThrow(RdsError);

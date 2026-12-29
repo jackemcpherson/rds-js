@@ -103,8 +103,8 @@ Gzip payloads and compact ALTREP sequences expand fully in memory. Set explicit
 ceilings when you parse files that you do not control:
 
 ```ts
-// Throws RdsError if decompressed bytes exceed 64 MB or a compact ALTREP
-// sequence exceeds 1,000,000 elements.
+// Throws RdsError if the decompressed bytes exceed 64 MB, if all compact ALTREP
+// sequences together expand past 64 MB, or if one exceeds 1,000,000 elements.
 const data = await parseRds(buffer, {
   maxDecompressedBytes: 64 * 1024 * 1024,
   maxAltrepLength: 1_000_000,

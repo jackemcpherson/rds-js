@@ -5,6 +5,16 @@ This file records all notable project changes.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 The project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+This change tightens a documented limit for files you do not control.
+
+### Fixed in Unreleased
+
+- `maxDecompressedBytes` now covers the total size of all expanded ALTREP
+  compact sequences in a file. It was checked against each sequence alone, so a
+  small file holding many sequences could still exhaust memory.
+
 ## [0.4.0] - 2026-12-04
 
 This release fixes cross-runtime `NA_real_` parsing, hardens ALTREP and gzip
